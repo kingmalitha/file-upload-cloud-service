@@ -1,0 +1,385 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Serverless file upload system with user-based organization"
+
+Parameters:
+  ProjectName:
+    Type: String
+    Description: Unique project name (lowercase, no spaces)
+    Default: myapp
+    AllowedPattern: "^[a-z0-9-]+$"
+    ConstraintDescription: Must contain only lowercase letters, numbers, and hyphens
+
+  Environment:
+    Type: String
+    Description: Environment name
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+Resources:
+  # ============================================
+  # S3 BUCKETS
+  # ============================================
+
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-uploads-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["*"]
+            AllowedMethods: [PUT, POST]
+            AllowedOrigins: ["*"]
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteTempFiles
+            Status: Enabled
+            ExpirationInDays: 1
+
+  LambdaCodeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-lambda-code-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+
+  AssetsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-assets-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["*"]
+            AllowedMethods: [GET, HEAD]
+            AllowedOrigins: ["*"]
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionOldFiles
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: STANDARD_IA
+              - TransitionInDays: 365
+                StorageClass: GLACIER_IR
+
+  # ============================================
+  # DYNAMODB TABLE
+  # ============================================
+
+  MetadataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-${Environment}-file-metadata"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: fileId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: uploadedAt
+          AttributeType: N
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: fileId
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: status-uploadedAt-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: uploadedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  # ============================================
+  # IAM ROLES
+  # ============================================
+
+  # Role for your backend server (NestJS)
+  BackendServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-backend-server-role"
+      Description: "Role for backend server to generate presigned URLs and manage file metadata"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - "arn:aws:iam::aws:policy/CloudWatchLogsReadOnlyAccess"
+      Policies:
+        - PolicyName: BackendServerPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Generate presigned URLs for uploads bucket
+              - Sid: GeneratePresignedUrls
+                Effect: Allow
+                Action:
+                  - "s3:PutObject"
+                  - "s3:PutObjectAcl"
+                Resource: !Sub "${UploadsBucket.Arn}/*"
+
+              # Read from assets bucket (optional - for generating download URLs)
+              - Sid: ReadAssetsForDownload
+                Effect: Allow
+                Action:
+                  - "s3:GetObject"
+                  - "s3:ListBucket"
+                Resource:
+                  - !GetAtt AssetsBucket.Arn
+                  - !Sub "${AssetsBucket.Arn}/*"
+
+              # Manage file metadata in DynamoDB
+              - Sid: ManageFileMetadata
+                Effect: Allow
+                Action:
+                  - "dynamodb:PutItem"
+                  - "dynamodb:GetItem"
+                  - "dynamodb:UpdateItem"
+                  - "dynamodb:DeleteItem"
+                  - "dynamodb:Query"
+                  - "dynamodb:Scan"
+                Resource:
+                  - !GetAtt MetadataTable.Arn
+                  - !Sub "${MetadataTable.Arn}/index/*"
+
+  # IAM User for backend server (to use with AWS SDK)
+  BackendServerUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${ProjectName}-${Environment}-backend-user"
+      Policies:
+        - PolicyName: AssumeBackendServerRole
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: "sts:AssumeRole"
+                Resource: !GetAtt BackendServerRole.Arn
+
+  # Access key for backend server (to use with AWS SDK)
+  BackendServerAccessKey:
+    Type: AWS::IAM::AccessKey
+    DependsOn: BackendServerUser
+    Properties:
+      UserName: !Ref BackendServerUser
+
+  # Role for Lambda resize function
+  ResizeLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-resize-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+      Policies:
+        - PolicyName: ResizeLambdaPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadFromUploadsBucket
+                Effect: Allow
+                Action:
+                  - "s3:GetObject"
+                  - "s3:GetObjectVersion"
+                Resource: !Sub "${UploadsBucket.Arn}/*"
+
+              - Sid: WriteToAssetsBucket
+                Effect: Allow
+                Action:
+                  - "s3:PutObject"
+                  - "s3:PutObjectAcl"
+                Resource: !Sub "${AssetsBucket.Arn}/*"
+
+              - Sid: DeleteFromUploadsBucket
+                Effect: Allow
+                Action:
+                  - "s3:DeleteObject"
+                Resource: !Sub "${UploadsBucket.Arn}/*"
+
+              - Sid: UpdateMetadata
+                Effect: Allow
+                Action:
+                  - "dynamodb:UpdateItem"
+                  - "dynamodb:PutItem"
+                  - "dynamodb:GetItem"
+                  - "dynamodb:Query"
+                Resource: !GetAtt MetadataTable.Arn
+
+  # ============================================
+  # LAMBDA FUNCTION
+  # ============================================
+
+  ResizeLambdaFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Environment}-resize"
+      Description: "Processes uploaded files - resizes images and moves documents"
+      Handler: index.handler
+      Runtime: nodejs20.x
+      Role: !GetAtt ResizeLambdaRole.Arn
+      Timeout: 300
+      MemorySize: 2048
+      EphemeralStorage:
+        Size: 2048
+      Environment:
+        Variables:
+          UPLOADS_BUCKET: !Ref UploadsBucket
+          ASSETS_BUCKET: !Ref AssetsBucket
+          METADATA_TABLE: !Ref MetadataTable
+          NODE_ENV: !Ref Environment
+      Code:
+        ZipFile: |
+          exports.handler = async (event) => {
+            console.log("Lambda function placeholder - deploy actual code using deploy-lambda.sh");
+            console.log("Event:", JSON.stringify(event));
+            return { statusCode: 200, body: "Placeholder" };
+          };
+
+  ResizeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ResizeLambdaFunction
+      Action: "lambda:InvokeFunction"
+      Principal: s3.amazonaws.com
+      SourceArn: !GetAtt UploadsBucket.Arn
+
+  # Note: S3 bucket notifications are configured separately after stack creation
+  # This avoids circular dependency issues. Use deploy-lambda.sh to update the function code.
+
+  # ============================================
+  # CLOUDFRONT CDN
+  # ============================================
+
+  CloudFrontOAI:
+    Type: AWS::CloudFront::CloudFrontOriginAccessIdentity
+    Properties:
+      CloudFrontOriginAccessIdentityConfig:
+        Comment: !Sub "OAI for ${ProjectName} assets"
+
+  AssetsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AssetsBucket
+      PolicyDocument:
+        Statement:
+          - Sid: AllowCloudFrontAccess
+            Effect: Allow
+            Principal:
+              CanonicalUser: !GetAtt CloudFrontOAI.S3CanonicalUserId
+            Action: "s3:GetObject"
+            Resource: !Sub "${AssetsBucket.Arn}/*"
+
+  CdnDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub "${ProjectName} CDN"
+        Enabled: true
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: S3AssetsOrigin
+            DomainName: !GetAtt AssetsBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: !Sub "origin-access-identity/cloudfront/${CloudFrontOAI}"
+        DefaultCacheBehavior:
+          TargetOriginId: S3AssetsOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          OriginRequestPolicyId: 88a5eaf4-2fd4-4709-b370-b4c650ea3fcf
+
+Outputs:
+  LambdaCodeBucketName:
+    Description: "Lambda code bucket name"
+    Value: !Ref LambdaCodeBucket
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-lambda-code-bucket"
+
+  UploadsBucketName:
+    Description: "Uploads bucket name"
+    Value: !Ref UploadsBucket
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-uploads-bucket"
+
+  AssetsBucketName:
+    Description: "Assets bucket name"
+    Value: !Ref AssetsBucket
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-assets-bucket"
+
+  MetadataTableName:
+    Description: "DynamoDB table name"
+    Value: !Ref MetadataTable
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-metadata-table"
+
+  CloudFrontDomain:
+    Description: "CloudFront domain for assets"
+    Value: !GetAtt CdnDistribution.DomainName
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-cdn-domain"
+
+  ResizeLambdaArn:
+    Description: "Resize Lambda function ARN"
+    Value: !GetAtt ResizeLambdaFunction.Arn
+
+  BackendServerRoleArn:
+    Description: "IAM Role ARN for backend server"
+    Value: !GetAtt BackendServerRole.Arn
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-backend-role"
+
+  BackendAccessKeyId:
+    Description: "Access Key ID for backend server (STORE SECURELY!)"
+    Value: !Ref BackendServerAccessKey
+
+  BackendSecretAccessKey:
+    Description: "Secret Access Key for backend server (STORE SECURELY!)"
+    Value: !GetAtt BackendServerAccessKey.SecretAccessKey

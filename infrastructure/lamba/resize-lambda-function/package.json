@@ -1,0 +1,16 @@
+{
+  "name": "resize-lambda-function",
+  "version": "1.0.0",
+  "description": "Lambda function to resize images and move files",
+  "main": "index.js",
+  "scripts": {
+    "build": "npm install --production && zip -r function.zip . -x '*.git*' 'node_modules/.cache/*'",
+    "deploy": "./deploy.sh"
+  },
+  "dependencies": {
+    "sharp": "^0.33.0"
+  },
+  "engines": {
+    "node": ">=20.x"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "yaml.customTags": [
+    "!Sub",
+    "!Ref",
+    "!GetAtt",
+    "!Join",
+    "!FindInMap",
+    "!ImportValue",
+    "!If",
+    "!Equals",
+    "!And",
+    "!Or",
+    "!Not"
+  ]
+}
